@@ -1,102 +1,179 @@
 # HMB Contraception Model
 
-A modeling framework for analyzing the impact of hormonal IUD, oral contraceptive pills, and tranexamic acid on heavy menstrual bleeding (HMB), which in turn affects schooling attendance and anemia outcomes.
+A modeling framework for analyzing the impact of hormonal IUD, oral contraceptive pills,
+tranexamic acid and NSAIDs on heavy menstrual bleeding (HMB), which in turn affects
+schooling attendance and anemia outcomes.
 
 ## Overview
 
-This package extends [Starsim](https://github.com/starsimhub/starsim) and [FPsim](https://github.com/fpsim/fpsim) to model heavy menstrual bleeding and interventions to reduce it. The model tracks:
+This package extends [Starsim](https://github.com/starsimhub/starsim) and
+[FPsim](https://github.com/fpsim/fpsim) to model heavy menstrual bleeding and
+interventions to reduce it. The model tracks:
 
 - Heavy menstrual bleeding states and transitions
-- Contraceptive use (hormonal IUD, oral pills)
-- Tranexamic acid treatment
+- Care-seeking behaviour, and how it changes under demand-creation scenarios
+- Treatment with NSAIDs, tranexamic acid, oral contraceptive pills and hormonal IUD
+- Anemia among women with HMB
 - Educational impacts of HMB
 - Population-level outcomes
 
-## Modular architecture
+## Treatment model: weighted pool
 
-The model implements a modular treatment architecture where each treatment (NSAID, TXA, Pill, hIUD) is a standalone intervention that can be used independently or combined in a cascade. The `HMBCascade` orchestrator coordinates sequential treatment offering.
+Treatment assignment is **pool-based**, implemented in `interventions_pool.py` by the
+`HMBPool` orchestrator.
 
-## Care treatment pathway
+When a woman seeks care she draws **once** from a weighted distribution across all four
+treatments, rather than being walked through a fixed sequence. Options she is not eligible
+for are zeroed out and the remaining weights are renormalized per person before the draw.
+A woman is ineligible for a treatment if she has already tried it and it failed, or — for
+Pill and hIUD — if she has fertility intent.
 
-The care cascade for HMB management follows a sequential progression through treatment options based on care-seeking behavior, treatment effectiveness, and adherence:
+Access is controlled by a single global `prob_offer` gate, applied **once before** the
+treatment draw, so it sets the fraction of care-seekers who receive any treatment at all.
+With `prob_offer = 0.70`, 30% of seekers leave untreated. The relationship is simply:
+
+```
+P(woman gets treatment i) = prob_offer x tx_weight_i
+```
+
+where `tx_weights` are percentages of those *offered* treatment and sum to ~100.
+
+> **Note:** this replaced an earlier sequential cascade (NSAID -> TXA -> Pill -> hIUD).
+> The old implementation still exists as `interventions.py` / `HMBCascade` and is kept
+> for reference and for the older `run_cascade.py` and `run_care_*_sensitivity.py`
+> scripts, but it is **not** the current model. New work should use `HMBPool`.
+
+### Pre/post intervention switching
+
+`tx_weights`, `prob_offer` and the care-seeking parameters each have a `_pre` and `_post`
+form, switching at `intv_year` (default 2026). Every simulation therefore runs **identical
+status quo parameters** before the switch and diverges to scenario-specific parameters
+after, which makes scenarios directly comparable against a common history.
+
+Status quo (pre-2026): 10% ever-seek, 70% offered treatment, weights 50/25/25
+NSAID/TXA/Pill, no hIUD.
+
+### Care-seeking architecture
+
+Care-seeking is layered, so that "access" and "readiness" can be varied independently:
+
+| Layer | State | Meaning |
+|---|---|---|
+| 0 | `seektime` | Has she been symptomatic long enough to be "due" for care? |
+| 1 | `ever_seeker` | Access gate — will she ever seek care at all? (`p_ever_seek`) |
+| 2 | monthly arrival | Timing, with condition-specific rates for anemia and pain |
+| 3 | `care_episodes` | Episode cap, default max 3 visits |
+
+At the episode cap a woman either stops seeking care (90%) or is routed to hysterectomy
+(`p_hysterectomy_at_cap`, 10%).
+
+### Care treatment pathway
 
 ```mermaid
 flowchart TD
-    A[Heavy Menstrual Bleeding] --> B{Seeking care?}
-    B -->|No| Z[No treatment]
-    B -->|Yes| C{Offered NSAID?}
+    A[Heavy Menstrual Bleeding] --> S{Symptomatic long enough?<br/>Layer 0: seektime}
+    S -->|No| Z[No treatment]
+    S -->|Yes| B{Ever-seeker?<br/>Layer 1: p_ever_seek}
+    B -->|No| Z
+    B -->|Yes| C{Seeks care this month?<br/>Layer 2: monthly arrival}
+    C -->|No| C
+    C -->|Yes| D{Offered any treatment?<br/>prob_offer}
 
-    C -->|Yes| D{Accepts NSAID?}
-    C -->|No| E{Offered TXA?}
-    D -->|No| E
-    D -->|Yes| F[On NSAID]
+    D -->|No| Y[Visit used, untreated]
+    D -->|Yes| E[Zero out ineligible options<br/>tried-and-failed, fertility intent]
+    E --> F[Renormalize weights<br/>and draw ONE treatment]
 
-    E -->|Yes| G{Accepts TXA?}
-    E -->|No| H{Offered Pill?}
-    G -->|No| H
-    G -->|Yes| I[On TXA]
+    F --> G[On NSAID]
+    F --> H[On TXA]
+    F --> I[On Pill]
+    F --> J[On hIUD]
 
-    H -->|Yes & No fertility intent| J{Accepts Pill?}
-    H -->|No or Has fertility intent| K{Offered hIUD?}
-    J -->|No| K
-    J -->|Yes| L[On Pill]
+    G --> K{Effective after 3 months?}
+    H --> K
+    I --> K
+    J --> K
 
-    K -->|Yes & No fertility intent| M{Accepts hIUD?}
-    K -->|No or Has fertility intent| Z
-    M -->|No| Z
-    M -->|Yes| N[On hIUD]
+    K -->|No| L[Stop treatment<br/>mark as tried-and-failed]
+    K -->|Yes| M{Adherent?}
+    M -->|No| L
+    M -->|Yes| N[Continue treatment]
 
-    F --> O{Effective after 3 months?}
-    I --> O
-    L --> O
-    N --> O
+    N --> O{Duration ends?}
+    O -->|No| N
+    O -->|Yes| P{Episode cap reached?<br/>Layer 3: max 3}
+    L --> P
+    Y --> P
 
-    O -->|Yes| P{Adherent?}
-    O -->|No| Q[Stop treatment]
-
-    P -->|Yes| R[Continue treatment]
-    P -->|No| Q
-
-    Q --> B
-    R --> S{Treatment duration ends?}
-    S -->|Yes| B
-    S -->|No| R
+    P -->|No| C
+    P -->|Yes| Q{Hysterectomy?<br/>10%}
+    Q -->|Yes| R[Hysterectomy]
+    Q -->|No| T[Gave up seeking care]
 
     style A fill:#ffcccc
-    style F fill:#ccffcc
+    style G fill:#ccffcc
+    style H fill:#ccffcc
     style I fill:#ccffcc
-    style L fill:#ccffcc
+    style J fill:#ccffcc
     style N fill:#ccffcc
-    style R fill:#ccffcc
     style Z fill:#ffeecc
+    style T fill:#ffeecc
+    style R fill:#ffddcc
 ```
 
-**Key features of the pathway:**
-- **Care-seeking behavior**: Influenced by anemia status, menstrual pain, and individual propensity
-- **Sequential cascade**: NSAID → TXA → Pill → hIUD
-- **Fertility intent**: Blocks access to hormonal contraceptives (pill/hIUD) for women planning pregnancy
-- **Treatment effectiveness**: Assessed after 3 months based on HMB resolution
-- **Adherence**:
-  - Stochastic with treatment-specific probabilities (NSAID: 70%, TXA: 60%, Pill: 75%, hIUD: 85%)
-  - Use-at-will treatments (NSAIDs/TXA): Probabilistic discontinuation when non-adherent
-  - Continuous treatments (Pill/hIUD): Immediate cessation when non-adherent
-- **Treatment duration**: Automatic stopping after predefined duration or due to ineffectiveness/non-adherence
-- **Re-entry**: Individuals whose treatment stops can re-enter the care pathway if HMB persists
-- **Treatment continuation**: Women can continue treatments that worked for them rather than being forced to progress through the cascade
+### Default treatment parameters
+
+| Treatment | Efficacy | Adherence | Fertility intent blocks? |
+|---|---|---|---|
+| NSAID | 0.33 | 0.80 | No |
+| TXA | 0.45 | 0.70 | No |
+| Pill | 0.59 | 0.80 | Yes |
+| hIUD | 0.88 | 1.00 | Yes |
+
+Effectiveness is assessed 3 months after starting (`time_to_assess`). Women whose
+treatment stops can re-enter the pathway if HMB persists, subject to the episode cap, and
+a treatment that worked is continued rather than being swapped.
+
+## Repository structure
+
+### Core modules
+
+| File | Purpose |
+|---|---|
+| `menstruation.py` | HMB natural history and menstrual states |
+| `education.py` | Schooling module |
+| `interventions_pool.py` | **Current treatment model** — `HMBPool`, `HMBCounterfactual` |
+| `analyzers.py` | Result tracking, incl. `track_hmb_anemia` |
+| `utils.py` | Shared helpers |
+| `interventions.py` | *Legacy* sequential cascade (`HMBCascade`) — superseded |
+
+### Analysis scripts
+
+Run these from the repository root; they use bare imports and write output to paths
+relative to the working directory.
+
+| Script | What it does | Output |
+|---|---|---|
+| `run_scenarios.py` | 3 care-seeking levels (10/20/35% ever-seek) x 3 hIUD uptake levels, plus counterfactual | `figures_scenarios/`, `results_scenarios/` |
+| `run_scenarios_care_hiud.py` | Counterfactual + 6 interventions (3 care levels x with/without 40% hIUD), all at 90% offer rate | `figures_scenarios/care_hiud/` |
+| `stats_interventions2.py` | Treatment usage: care visits, treatment mix, durations, person-months | `figures_treatment_usage/` |
+| `run_anemia_risk_sensitivity.py` | Sensitivity to RR of anemia given HMB (3 levels) x hIUD uptake (3 levels) | `figures_anemia_sa/` |
+| `SA_episode_cap.py` | Sensitivity to the Layer 3 episode cap | `figures_episode_sa/` |
+| `calibrate_p_hmb.py` | Calibrates HMB prevalence so that under status quo treatment, observed prevalence is ~48% | — |
+
+Figures and results are gitignored and not committed.
+
+Typical settings across the scenario scripts: 10 seeds, 2017-2035, intervention year 2026,
+`n_agents=10000` scaled to a total population of 55M.
 
 ## Installation
 
-### Quick install
-
-Clone the repository and install in development mode:
-
 ```bash
-git clone https://github.com/[your-org]/HMB_contraception.git
+git clone https://github.com/fpsim/HMB_contraception.git
 cd HMB_contraception
 pip install -e .
 ```
 
-### Install with all dependencies
+With development dependencies:
 
 ```bash
 pip install -e .[dev]
@@ -105,175 +182,72 @@ pip install -e .[dev]
 ## Requirements
 
 - Python 3.9-3.13
-- starsim
-- fpsim
-- numpy
-- pandas
-- sciris
-- matplotlib
-- seaborn
+- starsim, fpsim
+- numpy, pandas, sciris, matplotlib, seaborn
 
 ## Usage
 
-### Basic example
-
-```python
-import hmb_contraception as hc
-import starsim as ss
-
-# Create a simulation with HMB module
-sim = ss.Sim(
-    modules=[
-        hc.Menstruation(),
-        hc.Education(),
-    ]
-)
-sim.run()
-sim.plot()
-```
-
-### Using the treatment cascade with analyzers
+### Running a pool simulation
 
 ```python
 import fpsim as fp
-import starsim as ss
+import sciris as sc
 from menstruation import Menstruation
 from education import Education
-from interventions import HMBCascade
-from analyzers import track_hmb_anemia, track_cascade
+from interventions_pool import HMBPool
+from analyzers import track_hmb_anemia
 
-# Create modules
-mens = Menstruation()
-edu = Education()
+pool = HMBPool(pars=dict(
+    intv_year=2026,
 
-# Create cascade intervention and analyzers
-cascade = HMBCascade(
-    pars=dict(
-        year=2020,
-        time_to_assess=ss.months(3),
-    )
-)
-anemia_analyzer = track_hmb_anemia()
-cascade_analyzer = track_cascade()
+    # Status quo before 2026
+    prob_offer_pre=0.70,
+    tx_weights_pre=sc.objdict(nsaid=0.50, txa=0.25, pill=0.25, hiud=0.0),
 
-# Create and run simulation
+    # Scenario after 2026: more access, hIUD available
+    prob_offer_post=0.90,
+    tx_weights_post=sc.objdict(nsaid=27.78, txa=13.89, pill=13.89, hiud=44.44),
+    care_behavior_post=sc.objdict(
+        p_ever_seek=0.20,
+        p_monthly_first=1/36,
+        p_monthly_first_anemic=1/12,
+        p_monthly_first_pain=1/24,
+        p_monthly_repeat=1/6,
+    ),
+))
+
 sim = fp.Sim(
-    start=2020,
-    stop=2030,
-    n_agents=5000,
+    start=2017,
+    stop=2035,
+    n_agents=10000,
+    total_pop=55_000_000,
     location='kenya',
-    education_module=edu,
-    connectors=[mens],
-    interventions=[cascade],
-    analyzers=[anemia_analyzer, cascade_analyzer],
+    education_module=Education(),
+    connectors=[Menstruation()],
+    interventions=[pool],
+    analyzers=[track_hmb_anemia()],
 )
 sim.run()
-
-# Access analyzer results
-print(f"Anemia-HMB relationships: {anemia_analyzer.results}")
-print(f"Cascade progression: {cascade_analyzer.results}")
 ```
 
-### Using individual treatment components
+### Counterfactual
+
+`HMBCounterfactual` subclasses `HMBPool` and holds status quo parameters throughout, so it
+never switches at `intv_year`. Use it as the comparison arm:
 
 ```python
-from interventions import NSAIDTreatment, TXATreatment
+from interventions_pool import HMBCounterfactual
 
-# Use individual treatments for component analysis
-nsaid = NSAIDTreatment(
-    pars=dict(
-        year=2020,
-        efficacy=0.5,
-        adherence=0.7,
-    )
-)
-
-sim = fp.Sim(
-    start=2020,
-    stop=2030,
-    n_agents=5000,
-    location='kenya',
-    education_module=edu,
-    connectors=[mens],
-    interventions=[nsaid],
-)
-sim.run()
+cf = HMBCounterfactual()
 ```
 
-### Running scenarios
+### Convenience builder
 
-The package includes several analysis scripts:
-
-- `run_baseline.py` - Baseline simulation and characteristics plotting
-- `run_cascade.py` - Full cascade intervention analysis with visualization
-- `run_component_analysis.py` - Component-level treatment impact analysis
-- `run_care_sensitivity.py` - Heterogeneous vs homogeneous care-seeking sensitivity analysis
-- `run_care_rate_sensitivity.py` - Base care-seeking rate sensitivity (10%/20%/35%) with calibrated coefficients
-- `run_care_hiud_sensitivity.py` - Joint care-seeking x hIUD uptake target sensitivity (3x3 grid)
-- `run_anemia_risk_sensitivity.py` - Anemia reduction under varying RR of anemia given HMB
-- `hiud_acceptance.py` - Calibration sweep for hIUD acceptance probabilities
-- `analyze_cascade_impact.py` - Treatment success probability calculations
-
-## Project structure
-
-- `menstruation.py` - Core HMB state module
-- `interventions.py` - Modular treatment interventions (NSAIDTreatment, TXATreatment, PillTreatment, hIUDTreatment, HMBCascade)
-- `education.py` - Educational impact modeling
-- `analyzers.py` - Specialized analyzers for tracking HMB-anemia relationships and cascade progression
-- `utils.py` - Shared utility functions (logistic regression)
-- `component_analysis.py` - Tools for analyzing individual treatment impacts
-- `analyze_cascade_impact.py` - Heuristic calculator for treatment success probabilities
-- `run_baseline.py` - Baseline simulation runner
-- `run_cascade.py` - Full cascade analysis runner
-- `run_component_analysis.py` - Component analysis runner
-- `run_care_sensitivity.py` - Heterogeneous vs homogeneous care-seeking sensitivity
-- `run_care_rate_sensitivity.py` - Base care-seeking rate sensitivity analysis
-- `run_care_hiud_sensitivity.py` - Joint care-seeking x hIUD uptake sensitivity
-- `run_anemia_risk_sensitivity.py` - Anemia risk sensitivity analysis
-- `hiud_acceptance.py` - hIUD acceptance calibration sweep
-- `tests/` - Comprehensive test suite
-- `data/` - Input data files
+`interventions_pool.make_pool_sim(seed=0, pool_pars=None, counterfactual=False)` builds a
+configured sim directly, which is what the scenario scripts use internally.
 
 ## Testing
 
-The package includes a comprehensive test suite in `tests/test_hmb_interventions.py` that validates:
-
-- Care-seeking rates respond appropriately to anemia and pain
-- Treatment effectiveness matches configured efficacy parameters
-- Treatment durations follow expected distributions
-- Treatment cascade progresses correctly through the care pathway
-
-Run tests with:
 ```bash
-cd tests
-pytest test_hmb_interventions.py -v
+pytest tests/
 ```
-
-## Version
-
-Current version: 0.4.0
-
-See [CHANGELOG.md](CHANGELOG.md) for version history.
-
-### What's new in 0.4.0
-
-- **Modular intervention architecture**: Refactored monolithic intervention into standalone treatment classes (NSAIDTreatment, TXATreatment, PillTreatment, hIUDTreatment) with HMBCascade orchestrator
-- **Enhanced anemia tracking**: New `track_hmb_anemia()` analyzer monitors HMB-anemia relationships with stratified prevalence
-- **Critical bug fixes**:
-  - Fixed execution order to ensure interventions affect anemia outcomes (sequelae now calculated after interventions)
-  - Women can continue treatments that worked instead of being forced through cascade
-- **Treatment-specific adherence**: Use-at-will treatments (NSAIDs/TXA) use probabilistic discontinuation; continuous treatments (Pill/hIUD) use immediate cessation
-- **Component analysis tools**: New scripts for analyzing individual treatment impacts and cascade progression
-- **Comprehensive analyzers**: Track cascade depth, treatment progression, and care-seeking behavior
-
-## License
-
-[Add license information]
-
-## Citation
-
-[Add citation information when available]
-
-## Contact
-
-[Add contact information]
