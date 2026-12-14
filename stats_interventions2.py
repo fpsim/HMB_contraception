@@ -665,7 +665,7 @@ def plot_treatment_distribution(raw, years_monthly):
         if idx == 0:
             ax.set_ylabel('% of HMB women on treatment')
         ax.set_title(care_info.label)
-        ax.set_xlim([PLOT_START, STOP]); ax.set_ylim(0, 30)
+        ax.set_xlim([2022, STOP]); ax.set_ylim(0, 50)  # Changed: start 2022, ylim 50
         ax.spines['top'].set_visible(False); ax.spines['right'].set_visible(False)
         ax.legend(frameon=False, fontsize=8, loc='upper left')
 

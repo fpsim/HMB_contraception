@@ -231,17 +231,18 @@ class HMBTreatmentBase(ss.Intervention):
         """
         Determine who seeks care this month.
 
-        Layer 1 (ever-seeker) is already assigned before this runs.
-        This method implements Layer 2: among eligible ever-seekers,
-        draw Bernoulli(p) where p depends on:
-          - First visit vs repeat visit
-          - Anemia/pain status (first visits only)
+        Now requires BOTH seektime=1 (ready) AND ever_seeker=1 (access).
 
-        First-visit rates (condition-specific):
-          Base:    p_monthly_first          (default 1/36)
-          Pain:    p_monthly_first_pain     (default 1/24)
-          Anemia:  p_monthly_first_anemic   (default 1/12)
-          Both:    takes the fastest (anemia)
+        Applies "invitation delay" (faster rate) for women who:
+          - Were newly assigned ever_seeker at intervention year
+          - Already had seektime=1 when invited
+          - Are seeking care for the first time
+
+        First-visit rates:
+          Invited:   p_monthly_invited        (default 1/3 = 3 months)
+          Base:      p_monthly_first          (default 1/36)
+          Pain:      p_monthly_first_pain     (default 1/24)
+          Anemia:    p_monthly_first_anemic   (default 1/12)
 
         Repeat-visit rate:
           Always p_monthly_repeat (default 1/6), regardless of condition.
@@ -256,12 +257,15 @@ class HMBTreatmentBase(ss.Intervention):
             if orch is not None:
                 on_any = orch.on_any_treatment
                 is_ever_seeker = orch.ever_seeker
+                has_seektime = orch.seektime  # NEW: require seektime=1
             else:
                 on_any = self.on_treatment
                 is_ever_seeker = self.ever_seeker
+                has_seektime = self.ever_seeker  # Fallback for standalone
 
-            # Build eligibility mask
+            # Build eligibility mask - NOW REQUIRES BOTH seektime=1 AND ever_seeker=1
             eligible = (is_ever_seeker &
+                       has_seektime &
                        ppl.menstruation.hmb &
                        ppl.menstruation.menstruating &
                        ~ppl.fp.pregnant &
@@ -279,6 +283,7 @@ class HMBTreatmentBase(ss.Intervention):
 
         # ── Compute per-person monthly probability ──
         cb = self.pars.care_behavior
+        orch = self._get_hmb_intervention()
 
         # Start with base first-visit rate for everyone
         p_monthly = np.full(len(uids), cb.p_monthly_first, dtype=float)
@@ -287,7 +292,20 @@ class HMBTreatmentBase(ss.Intervention):
         ever_sought = np.asarray(self.ever_sought_care[uids])
         first_time = ~ever_sought
 
-        # For first-time seekers: apply condition-specific rates
+        # NEW: Check for "invited" women (became ever_seeker at intervention year)
+        # These get the faster invitation rate if it's their first visit
+        if orch is not None and first_time.any():
+            ti_became = np.asarray(orch.ti_became_ever_seeker[uids])
+            # Find timestep when intervention happened
+            intv_ti = int((orch.pars.intv_year - orch.sim.pars.start) * 12)
+
+            # Invited = became ever_seeker at intervention
+            invited_mask = first_time & (ti_became == intv_ti)
+
+            if invited_mask.any():
+                p_monthly[invited_mask] = orch.pars.p_monthly_invited
+
+        # For non-invited first-time seekers: apply condition-specific rates
         # Pain gives a faster rate than base
         pain_mask = first_time & np.asarray(self.sim.people.menstruation.pain[uids])
         p_monthly[pain_mask] = np.maximum(
@@ -860,15 +878,23 @@ class HMBPool(ss.Intervention):
             # Repeat cap (Layer 3)
             max_care_episodes=3,
             p_hysterectomy_at_cap=0.10,
+
+            # Invitation delay (for newly invited seekers)
+            p_monthly_invited=1/3,  # 3-month average delay for invited seekers
         )
         self.update_pars(pars, **kwargs)
 
         # ── Orchestrator-level states ──
         self.define_states(
-            # Layer 1
+            # Layer 0: Seektime (readiness)
+            ss.BoolState('seektime'),  # Has she been symptomatic long enough to be "due"?
+
+            # Layer 1: Ever-seeker (access)
             ss.BoolState('ever_seeker'),
             ss.BoolState('ever_seeker_assigned'),
-            # Layer 3
+            ss.FloatArr('ti_became_ever_seeker'),  # Track when she became an ever_seeker
+
+            # Layer 3: Episode cap
             ss.FloatArr('care_episodes', default=0),
             ss.BoolState('gave_up'),
             ss.BoolState('had_hysterectomy'),
@@ -876,6 +902,7 @@ class HMBPool(ss.Intervention):
 
         # Distributions
         self._p_ever_seek = ss.bernoulli(p=0)
+        self._p_seektime = ss.bernoulli(p=0)  # For seektime updates
         self._p_hysterectomy = ss.bernoulli(p=0)
         self._p_offer = ss.bernoulli(p=0)
 
@@ -943,6 +970,8 @@ class HMBPool(ss.Intervention):
             tx.init_post()
         # For episode detection (Layer 3)
         self._prev_any_seeking_uids = set()
+        # For intervention re-draw tracking
+        self._intervention_redraw_done = False
 
     # ------------------------------------------------------------------ step
 
@@ -951,9 +980,10 @@ class HMBPool(ss.Intervention):
         One timestep of the pool model.
 
         Order:
+          0. Update seektime (readiness to seek care)
           1. Pre-step hooks (e.g., hIUD set_states)
           2. Stop expired treatments
-          3. Layer 1: assign ever-seekers to new HMB women
+          3. Layer 1: assign ever-seekers to new HMB women (+ re-draw at intervention)
           4. Layer 2: centralised care-seeking (one determination, shared)
           5. Layer 3: enforce episode cap
           6. Random treatment assignment from pool
@@ -963,8 +993,11 @@ class HMBPool(ss.Intervention):
         """
         if self.sim.t.now() < self.pars.year:
             return
-        
-        # 0. Select time-appropriate care behavior and push to child treatments
+
+        # 0a. Update seektime for women with HMB
+        self._update_seektime()
+
+        # 0b. Select time-appropriate care behavior and push to child treatments
         if self.sim.t.now() >= self.pars.intv_year:
             active_cb = self.pars.care_behavior_post
         else:
@@ -981,7 +1014,7 @@ class HMBPool(ss.Intervention):
         for tx in self.treatments.values():
             tx.stop_treatment()
 
-        # 3. Layer 1: ever-seeker assignment
+        # 3. Layer 1: ever-seeker assignment (includes re-drawing at intervention)
         self._assign_ever_seekers()
 
         # 4. Layer 2: centralised care-seeking
@@ -1011,34 +1044,112 @@ class HMBPool(ss.Intervention):
         for tx in self.treatments.values():
             tx.check_continuation()
 
+    # ------------------------------------------------ Layer 0: seektime (readiness)
+
+    def _update_seektime(self):
+        """
+        Update seektime for women with HMB who aren't yet "due" for care-seeking.
+
+        Each month, women with seektime=0 draw Bernoulli based on current condition:
+          - Anemic: 1/12 (12-month average)
+          - Pain: 1/24 (24-month average)
+          - Neither: 1/36 (36-month average)
+
+        Once seektime flips to 1, it stays 1 permanently (she's "ready").
+        """
+        ppl = self.sim.people
+
+        # Find women with HMB who don't yet have seektime=1
+        eligible = (ppl.menstruation.hmb &
+                   ppl.menstruation.menstruating &
+                   ~self.seektime).uids
+
+        if len(eligible) == 0:
+            return
+
+        # Determine rate based on current condition
+        # Start with baseline rate for everyone
+        cb = self.pars.care_behavior_pre  # Use pre rates for seektime (not intervention-dependent)
+        p_monthly = np.full(len(eligible), cb.p_monthly_first, dtype=float)
+
+        # Pain gives faster rate
+        pain_mask = np.asarray(ppl.menstruation.pain[eligible])
+        p_monthly[pain_mask] = np.maximum(p_monthly[pain_mask], cb.p_monthly_first_pain)
+
+        # Anemia gives even faster rate (wins over pain)
+        anemic_mask = np.asarray(ppl.menstruation.anemic[eligible])
+        p_monthly[anemic_mask] = np.maximum(p_monthly[anemic_mask], cb.p_monthly_first_anemic)
+
+        # Cap at 1.0
+        np.minimum(p_monthly, 1.0, out=p_monthly)
+
+        # Draw Bernoulli for each woman
+        self._p_seektime.set(p_monthly)
+        becomes_ready = self._p_seektime.filter(eligible)
+
+        # Flip seektime to 1 permanently
+        self.seektime[becomes_ready] = True
+
     # ------------------------------------------------ Layer 1: ever-seeker
 
     def _assign_ever_seekers(self):
         """
-        One-time draw for new HMB women: will she ever seek care?
+        Assign ever_seeker status to women.
 
-        Bernoulli(p_ever_seek). Women who get False never enter care.
-        Runs each step to catch new HMB cases (onset, births aging in).
+        Two pathways:
+        1. New HMB cases: Draw Bernoulli(p_ever_seek) based on current year
+        2. At intervention year: Re-draw existing non-seekers at incremental probability
+
+        Tracks ti_became_ever_seeker to distinguish invited vs. always-seeker women.
         """
         ppl = self.sim.people
+
+        # ── Pathway 1: New HMB cases ──
         new_hmb = (ppl.menstruation.hmb &
                    ppl.menstruation.menstruating &
                    ~self.ever_seeker_assigned).uids
 
-        if len(new_hmb) == 0:
-            return
+        if len(new_hmb) > 0:
+            self.ever_seeker_assigned[new_hmb] = True
 
-        self.ever_seeker_assigned[new_hmb] = True
-        
-        if self.sim.t.now() >= self.pars.intv_year:
-            p_es = self.pars.care_behavior_post.p_ever_seek
-        else:
-            p_es = self.pars.care_behavior_pre.p_ever_seek
+            if self.sim.t.now() >= self.pars.intv_year:
+                p_es = self.pars.care_behavior_post.p_ever_seek
+            else:
+                p_es = self.pars.care_behavior_pre.p_ever_seek
 
-        self._p_ever_seek.set(p_es)
-        
-        assigned_true = self._p_ever_seek.filter(new_hmb)
-        self.ever_seeker[assigned_true] = True
+            self._p_ever_seek.set(p_es)
+            assigned_true = self._p_ever_seek.filter(new_hmb)
+
+            if len(assigned_true) > 0:
+                self.ever_seeker[assigned_true] = True
+                self.ti_became_ever_seeker[assigned_true] = self.ti
+
+        # ── Pathway 2: Re-draw existing non-seekers at intervention ──
+        # Only happens once, at the first timestep of intervention year
+        if (self.sim.t.now() >= self.pars.intv_year and
+            not self._intervention_redraw_done):
+
+            self._intervention_redraw_done = True
+
+            # Find existing HMB women who are not ever_seekers
+            existing_non_seekers = (ppl.menstruation.hmb &
+                                   ppl.menstruation.menstruating &
+                                   self.ever_seeker_assigned &
+                                   ~self.ever_seeker).uids
+
+            if len(existing_non_seekers) > 0:
+                # Calculate incremental probability
+                p_pre = self.pars.care_behavior_pre.p_ever_seek
+                p_post = self.pars.care_behavior_post.p_ever_seek
+                p_incremental = p_post - p_pre
+
+                if p_incremental > 0:
+                    self._p_ever_seek.set(p_incremental)
+                    upgraded = self._p_ever_seek.filter(existing_non_seekers)
+
+                    if len(upgraded) > 0:
+                        self.ever_seeker[upgraded] = True
+                        self.ti_became_ever_seeker[upgraded] = self.ti
 
     # ------------------------------------------------ Layer 3: episode cap
 
