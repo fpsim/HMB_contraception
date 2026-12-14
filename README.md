@@ -165,18 +165,33 @@ Figures and results are gitignored and not committed.
 Typical settings across the scenario scripts: 10 seeds, 2017-2035, intervention year 2026,
 `n_agents=10000` scaled to a total population of 55M.
 
-## Installation
+## Getting started
+
+This is a set of analysis scripts, not a library — there is nothing to import from
+elsewhere. Clone the repository, install the dependencies, and run the scripts from the
+repository root:
 
 ```bash
 git clone https://github.com/fpsim/HMB_contraception.git
 cd HMB_contraception
-pip install -e .
+pip install -r requirements.txt
 ```
 
-With development dependencies:
+Then run any of the analysis scripts listed above, for example:
 
 ```bash
-pip install -e .[dev]
+python run_scenarios.py
+```
+
+**Run from the repository root.** The scripts use bare imports (`from interventions_pool
+import HMBPool`) and write their output to paths relative to the working directory, so
+they will not work from another folder.
+
+To run the tests, you will also need `pytest`:
+
+```bash
+pip install pytest
+pytest tests/
 ```
 
 ## Requirements
@@ -245,9 +260,3 @@ cf = HMBCounterfactual()
 
 `interventions_pool.make_pool_sim(seed=0, pool_pars=None, counterfactual=False)` builds a
 configured sim directly, which is what the scenario scripts use internally.
-
-## Testing
-
-```bash
-pytest tests/
-```
